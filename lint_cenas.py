@@ -27,6 +27,13 @@ Regras (código: severidade):
   ROT001 aviso  rótulo de texto duplicado na mesma cena
   SET001 aviso  Arrow com buff < 0.25 (nasce/morre sobre ponto/rótulo)
   ROT002 aviso  next_to com buff < 0.15
+  ANC001 aviso  move_to com coordenada solta (sem âncora nomeada nem
+                relação com outro elemento): usar ESQ/MEIO_ESQ/CENTRO/
+                MEIO_DIR/DIR, LINHA_TITULO/LINHA_BASE ou next_to/
+                align_to/arrange — ver ancoras.py
+  ANC002 erro   move_to para ponto fora da área segura das âncoras
+                (|x| > AREA_X ou y fora de [AREA_BASE, AREA_TOPO]):
+                o crop do reel corta ou a legenda cobre
   SYN001 erro   arquivo não parseia como Python
 """
 from __future__ import annotations
@@ -39,6 +46,21 @@ import sys
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+try:
+    from ancoras import (AREA_BASE, AREA_TOPO, AREA_X, CENTRO, DIR, ESQ,
+                         LINHA_BASE, LINHA_TITULO, MEIO_DIR, MEIO_ESQ,
+                         eh_nome_ancora)
+except ImportError:  # lint copiado sozinho, sem o módulo ao lado
+    AREA_X, AREA_TOPO, AREA_BASE = 6.2, 3.35, -3.35
+    ESQ, MEIO_ESQ, CENTRO, MEIO_DIR, DIR = -4.6, -2.3, 0.0, 2.3, 4.6
+    LINHA_TITULO, LINHA_BASE = 3.0, -2.6
+
+    def eh_nome_ancora(nome):
+        return nome in {"ESQ", "MEIO_ESQ", "CENTRO", "MEIO_DIR", "DIR",
+                        "LINHA_TITULO", "LINHA_BASE", "AREA_X",
+                        "AREA_TOPO", "AREA_BASE"} \
+            or nome.startswith("CENTRO_")
 
 TEXT_CALLS = {"Text", "caixa", "chip", "nota", "legenda", "rotulo",
               "anotacao", "topo", "abertura", "titulo"}
@@ -69,6 +91,105 @@ def strings_in(node: ast.AST):
     for sub in ast.walk(node):
         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
             yield sub
+
+
+# ------------------------------------------------- âncoras (ANC001/002)
+_DIRECOES = {"LEFT": (-1.0, 0.0), "RIGHT": (1.0, 0.0),
+             "UP": (0.0, 1.0), "DOWN": (0.0, -1.0),
+             "UL": (-1.0, 1.0), "UR": (1.0, 1.0),
+             "DL": (-1.0, -1.0), "DR": (1.0, -1.0),
+             "ORIGIN": (0.0, 0.0)}
+# Na cena as colunas são vetores (ESQ = LEFT * 4.6); as linhas e a área
+# são escalares usados como UP * LINHA_BASE. O avaliador distingue.
+_ANCORA_VETOR = {"ESQ": (ESQ, 0.0), "MEIO_ESQ": (MEIO_ESQ, 0.0),
+                 "CENTRO": (CENTRO, 0.0), "MEIO_DIR": (MEIO_DIR, 0.0),
+                 "DIR": (DIR, 0.0)}
+_ANCORA_ESCALAR = {"AREA_X": AREA_X, "AREA_TOPO": AREA_TOPO,
+                   "AREA_BASE": AREA_BASE, "LINHA_TITULO": LINHA_TITULO,
+                   "LINHA_BASE": LINHA_BASE}
+
+
+def _avaliar_ponto(node):
+    """Avalia estaticamente uma expressão de ponto do move_to.
+
+    Devolve (x, y) quando a expressão é só números, direções do Manim e
+    âncoras nomeadas; None quando depende de variável/objeto (relação,
+    centro calculado etc.), caso em que o lint não julga o destino.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)  # escalar
+    if isinstance(node, ast.Name):
+        if node.id in _DIRECOES:
+            return _DIRECOES[node.id]
+        if node.id in _ANCORA_VETOR:
+            return _ANCORA_VETOR[node.id]
+        if node.id in _ANCORA_ESCALAR:
+            return _ANCORA_ESCALAR[node.id]
+        return None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        v = _avaliar_ponto(node.operand)
+        if v is None:
+            return None
+        sinal = -1.0 if isinstance(node.op, ast.USub) else 1.0
+        return sinal * v if isinstance(v, float) else (sinal * v[0], sinal * v[1])
+    if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+        a, b = _avaliar_ponto(node.left), _avaliar_ponto(node.right)
+        if a is None or b is None:
+            return None
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            s = 1.0 if isinstance(node.op, ast.Add) else -1.0
+            if isinstance(a, float) and isinstance(b, float):
+                return a + s * b
+            if isinstance(a, tuple) and isinstance(b, tuple):
+                return (a[0] + s * b[0], a[1] + s * b[1])
+            return None
+        if isinstance(node.op, ast.Mult):
+            if isinstance(a, float) and isinstance(b, float):
+                return a * b
+            if isinstance(a, float) and isinstance(b, tuple):
+                return (a * b[0], a * b[1])
+            if isinstance(a, tuple) and isinstance(b, float):
+                return (a[0] * b, a[1] * b)
+            return None
+        # Div: só escalar/escalar ou vetor/escalar
+        if isinstance(b, float) and b != 0:
+            if isinstance(a, float):
+                return a / b
+            if isinstance(a, tuple):
+                return (a[0] / b, a[1] / b)
+        return None
+    if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) >= 2:
+        vals = [_avaliar_ponto(e) for e in node.elts[:2]]
+        if all(isinstance(v, float) for v in vals):
+            return (vals[0], vals[1])
+        return None
+    if isinstance(node, ast.Call) and call_name(node) == "array" and node.args:
+        return _avaliar_ponto(node.args[0])  # np.array([x, y, 0])
+    return None
+
+
+def _coordenada_solta(node) -> bool:
+    """True se o destino do move_to é coordenada chutada: só números e
+    direções, sem âncora nomeada e sem relação com outro elemento
+    (get_center(), variável calculada, centro nomeado etc.)."""
+    nomes = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+    if any(eh_nome_ancora(n) for n in nomes):
+        return False
+    # relação ou cálculo com variável/objeto: não é coordenada solta
+    # (np.array([...]) é só o embrulho da coordenada, não relação)
+    for n in ast.walk(node):
+        if isinstance(n, ast.Subscript):
+            return False
+        if isinstance(n, ast.Attribute) and not (
+                n.attr == "array" and isinstance(n.value, ast.Name)
+                and n.value.id == "np"):
+            return False
+    desconhecidos = nomes - set(_DIRECOES) - {"np", "array"}
+    if desconhecidos:
+        return False
+    # sobrou só número/direção: solta, salvo ORIGIN puro (é o CENTRO)
+    return not (isinstance(node, ast.Name) and node.id == "ORIGIN")
 
 
 def lint_file(path: Path, root: Path) -> list[Finding]:
@@ -211,6 +332,25 @@ def lint_file(path: Path, root: Path) -> list[Finding]:
                     if name == "next_to" and kw.value.value < 0.15:
                         add(node.lineno, "ROT002", "aviso",
                             f"next_to com buff={kw.value.value} < 0.15 (rótulo colado)")
+
+            # ANC001/ANC002: referência de pontos por âncoras nomeadas
+            if name == "move_to" and node.args:
+                destino = node.args[0]
+                ponto = _avaliar_ponto(destino)
+                if isinstance(ponto, tuple) and (
+                        abs(ponto[0]) > AREA_X
+                        or not AREA_BASE <= ponto[1] <= AREA_TOPO):
+                    add(node.lineno, "ANC002", "erro",
+                        f"move_to para ({ponto[0]:.2f}, {ponto[1]:.2f}) fora "
+                        f"da área segura |x|<={AREA_X}, "
+                        f"y em [{AREA_BASE}, {AREA_TOPO}] (crop/legenda do reel)")
+                elif _coordenada_solta(destino):
+                    seg = ast.get_source_segment(src, destino) or "?"
+                    add(node.lineno, "ANC001", "aviso",
+                        f"move_to({seg}) é coordenada solta; posicionar por "
+                        "âncora (ESQ/MEIO_ESQ/CENTRO/MEIO_DIR/DIR, "
+                        "LINHA_TITULO/LINHA_BASE) ou relação "
+                        "(next_to/align_to/arrange)")
 
             # ROT001: coleta de rótulos
             if name in ("Text", "rotulo") and node.args:
