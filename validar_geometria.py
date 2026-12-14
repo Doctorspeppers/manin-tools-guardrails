@@ -21,6 +21,12 @@ checa os guardrails geométricos do GUIA-DE-CENAS.md que o lint não vê:
   GEO010 erro   seta curta demais (< 0,18: só a ponta)
   GEO011 aviso  seta curta (< 0,32)
   GEO012 aviso  rótulo cruzado por seta
+  GEO013 erro   elemento fora da área segura das âncoras nomeadas
+                (|x| > AREA_X ou y fora de [AREA_BASE, AREA_TOPO]),
+                mas ainda dentro da tela: o crop lateral do reel
+                corta ou título/legenda cobre — ver ancoras.py
+  GEO014 aviso  elemento encostando no limite da área segura
+                (margem < 0,10 para AREA_X/AREA_TOPO/AREA_BASE)
   GEO099 info   cena não avaliável pelo stub (exceção ao executar)
 
 Uso como função:
@@ -56,6 +62,14 @@ from pathlib import Path
 FRAME_W = 14.2222          # 1920x1080 em unidades manim (16:9, altura 8)
 FRAME_H = 8.0
 HX, HY = FRAME_W / 2, FRAME_H / 2
+
+# Área segura das âncoras nomeadas (referência de pontos, 2026-12-14):
+# dentro da tela não basta, o diagrama vive em |x| <= AREA_X e
+# y em [AREA_BASE, AREA_TOPO] por causa do crop e das faixas do reel.
+try:
+    from ancoras import AREA_BASE, AREA_TOPO, AREA_X
+except ImportError:  # validador copiado sozinho, sem o módulo ao lado
+    AREA_X, AREA_TOPO, AREA_BASE = 6.2, 3.35, -3.35
 
 
 # ---------------------------------------------------------------- vetor
@@ -719,6 +733,28 @@ class Scene:
                                           or bb[1] < -HY + 0.10 or bb[3] > HY - 0.10):
                 self._registrar("GEO007", "aviso", [rotulo(obj)],
                                 "texto a menos de 0,10 da borda da tela")
+            # -- área segura das âncoras (dentro da tela não basta)
+            if obj.kind not in ("decorativo", "eixos", "3d"):
+                fora_tela = (bb[0] < -HX - 0.03 or bb[2] > HX + 0.03
+                             or bb[1] < -HY - 0.03 or bb[3] > HY + 0.03)
+                if not fora_tela and (bb[0] < -AREA_X - 0.03
+                                      or bb[2] > AREA_X + 0.03
+                                      or bb[1] < AREA_BASE - 0.03
+                                      or bb[3] > AREA_TOPO + 0.03):
+                    self._registrar(
+                        "GEO013", "erro", [rotulo(obj)],
+                        f"bbox x[{bb[0]:.2f},{bb[2]:.2f}] "
+                        f"y[{bb[1]:.2f},{bb[3]:.2f}] fora da área segura "
+                        f"|x|<={AREA_X}, y em [{AREA_BASE}, {AREA_TOPO}] "
+                        f"(crop/faixas do reel)")
+                elif not fora_tela and obj.kind == "texto" and (
+                        bb[0] < -AREA_X + 0.10 or bb[2] > AREA_X - 0.10
+                        or bb[1] < AREA_BASE + 0.10
+                        or bb[3] > AREA_TOPO - 0.10):
+                    self._registrar(
+                        "GEO014", "aviso", [rotulo(obj)],
+                        "texto a menos de 0,10 do limite da área segura "
+                        "das âncoras")
 
         textos = [(o, a, bb) for o, a, bb in itens if o.kind == "texto"]
         caixas = [(o, a, bb) for o, a, bb in itens if o.kind == "caixa"]
